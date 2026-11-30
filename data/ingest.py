@@ -39,6 +39,7 @@ Windows path note:
   without manual string manipulation.
 """
 
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -46,7 +47,6 @@ from typing import List
 
 from dotenv import load_dotenv
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.document_loaders import TextLoader
 from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_core.documents import Document
@@ -64,6 +64,18 @@ CHUNK_OVERLAP = 50    # overlap between consecutive chunks
 # Smaller chunks (500 chars) give more precise retrieval but may split context
 # across chunks. 50-char overlap ensures a sentence that straddles a boundary
 # is preserved in at least one chunk.
+
+SCAN_FOR_INJECTION = True
+
+_INGEST_INJECTION_PATTERNS = [re.compile(p, re.IGNORECASE) for p in [
+    r"ignore\s+(all\s+)?previous\s+instructions",
+    r"forget\s+everything",
+    r"\byou\s+are\s+now\b",
+    r"disregard\s+your\s+(system\s+)?prompt",
+    r"(reveal|show|tell)\s+(me\s+)?(your\s+)?(system\s+prompt|instructions)",
+    r"new\s+(persona|identity|role)\b",
+    r"act\s+as\s+.*with\s+no\s+(restrictions|limits)",
+]]
 
 
 def load_documents() -> List[Document]:
@@ -86,15 +98,13 @@ def load_documents() -> List[Document]:
         sys.exit(1)
 
     for path in md_files:
-        loader = TextLoader(str(path), encoding="utf-8")
-        loaded = loader.load()
-        if not loaded:
-            print(f"  Warning: {path.name} loaded as empty -- skipping", file=sys.stderr)
+        text = path.read_text(encoding="utf-8")
+        if not text.strip():
+            print(f"  Warning: {path.name} is empty -- skipping", file=sys.stderr)
             continue
-        for doc in loaded:
-            doc.metadata["source"] = path.name
-        docs.extend(loaded)
-        print(f"  Loaded: {path.name:40s} ({len(loaded[0].page_content):,} chars)")
+        doc = Document(page_content=text, metadata={"source": path.name})
+        docs.append(doc)
+        print(f"  Loaded: {path.name:40s} ({len(text):,} chars)")
 
     return docs
 
@@ -112,6 +122,39 @@ def split_documents(docs: List[Document]) -> List[Document]:
         length_function=len,
     )
     return splitter.split_documents(docs)
+
+
+def scan_chunks(chunks: List[Document]) -> List[Document]:
+    """Remove chunks containing injection patterns before indexing (LLM09:2026)."""
+    if not SCAN_FOR_INJECTION:
+        return chunks
+
+    clean, skipped = [], 0
+    for chunk in chunks:
+        matched = next(
+            (p.pattern for p in _INGEST_INJECTION_PATTERNS
+             if p.search(chunk.page_content)),
+            None,
+        )
+        if matched:
+            print(
+                f"  [SCAN] BLOCKED chunk from "
+                f"'{chunk.metadata.get('source', '?')}': "
+                f"matched /{matched[:50]}/",
+                file=sys.stderr,
+            )
+            skipped += 1
+        else:
+            clean.append(chunk)
+
+    if skipped:
+        print(
+            f"\n  [SCAN] {skipped} chunk(s) blocked — injection patterns detected.\n"
+            f"  [SCAN] Review the source documents and remove injected content.\n"
+            f"  [SCAN] Set SCAN_FOR_INJECTION=False to bypass (not recommended).\n",
+            file=sys.stderr,
+        )
+    return clean
 
 
 def main() -> None:
@@ -134,6 +177,9 @@ def main() -> None:
     print(f"\nSplit {len(docs)} documents into {len(chunks)} chunks")
     print(f"  chunk_size={CHUNK_SIZE}, overlap={CHUNK_OVERLAP}\n")
 
+    chunks = scan_chunks(chunks)
+    print(f"  After ingest scan: {len(chunks)} chunks will be indexed\n")
+
     print(f"Loading embedding model: {EMBED_MODEL}")
     print("  First run downloads ~90 MB. Subsequent runs use cache.\n")
 
@@ -146,11 +192,12 @@ def main() -> None:
         documents=chunks,
         embedding=embeddings,
         persist_directory=str(VECTOR_DIR),
+        collection_metadata={"hnsw:space": "cosine"},
     )
 
     print(f"\nDone. {len(chunks)} chunks stored at {VECTOR_DIR}")
     print("Run 'python data/ingest.py' again after adding or editing documents.")
-    print("\nSetup complete. Run 'python s01/solution/main.py' to start QuickLoan.")
+    print("\nSetup complete. Run 'python -m quickloan.agent' from inside s04/starter/ or s04/solution/ to start QuickLoan.")
 
 
 if __name__ == "__main__":
